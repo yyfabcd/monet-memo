@@ -23,12 +23,11 @@
 
 ---
 
-## 2. スクリーンショット（Screenshots）
+## 2. 実機スクリーンショット（Screenshots）
 
-<!-- GitHubアップロード後、docs/screenshots/ に実機スクリーンショットを配置すると表示されます -->
-| 1. 新規作成（ゼロ摩擦入力） | 2. 未分類の仕分け（Triage） | 3. 一覧フィルタ＆時系列追記 |
+| 1. 未分類の仕分け（Triage） | 2. モネ配色カード一覧＆フィルタ | 3. 詳細画面＆時系列の進捗追記 |
 | :---: | :---: | :---: |
-| *(Screenshot: Capture)* | *(Screenshot: Triage)* | *(Screenshot: Library & Thread)* |
+| <img src="docs/screenshots/1_triage.png" width="250" alt="Triage"/> | <img src="docs/screenshots/2_library.png" width="250" alt="Library"/> | <img src="docs/screenshots/3_thread.png" width="250" alt="Thread"/> |
 
 ---
 

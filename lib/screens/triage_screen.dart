@@ -1,14 +1,31 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/memo_models.dart';
 import '../state/memo_controller.dart';
 import '../theme/monet_theme.dart';
-import '../utils/time_format.dart';
 import '../widgets/category_manager_sheet.dart';
 import '../widgets/motion_widgets.dart';
+import '../widgets/swipe_triage_deck.dart';
 
-/// 第二页：「未分类」（纯粹分拣台：点击莫奈色块染色并顺滑切换下一张）
+/// 记录最近一次可撤回动作（兼容撤回「向下投递分类」与撤回「上划删除」）
+sealed class _UndoRecord {
+  const _UndoRecord();
+}
+
+class _UndoClassify extends _UndoRecord {
+  final String memoId;
+  const _UndoClassify(this.memoId);
+}
+
+class _UndoDelete extends _UndoRecord {
+  final MemoItem deletedItem;
+  const _UndoDelete(this.deletedItem);
+}
+
+/// 第二页：「未分类」（74% 超大三层叠卡 + 底部紧凑 3 列莫奈投递坞）
 class TriageScreen extends StatefulWidget {
   final MemoController controller;
 
@@ -19,41 +36,97 @@ class TriageScreen extends StatefulWidget {
 }
 
 class _TriageScreenState extends State<TriageScreen> {
+  final SwipeTriageDeckController _deckController = SwipeTriageDeckController();
+  final Map<String, GlobalKey> _bucketKeys = {};
+
   int _skipOffset = 0;
-  String? _lastClassifiedMemoId;
-  Color? _tintingColor;
-  bool _tintingOut = false;
+  _UndoRecord? _lastUndo;
+  String? _hoveredCategoryId;
+  String? _swallowedCategoryId;
 
-  Future<void> _classifyCurrent(MemoItem current, MemoCategory cat) async {
-    if (_tintingOut) return;
-    HapticFeedback.selectionClick();
+  GlobalKey _keyForCategory(String categoryId) {
+    return _bucketKeys.putIfAbsent(categoryId, GlobalKey.new);
+  }
 
-    // 先触发卡片染上对应莫奈色块并微缩淡出的过渡动画
-    setState(() {
-      _tintingColor = cat.swatch.background;
-      _tintingOut = true;
-    });
+  /// 严格基于指尖真实屏幕坐标与各色块边界做精确命中（外扩仅 2px，不跨行串扰）
+  MemoCategory? _hitTestBucket(Offset fingerGlobalPoint) {
+    for (final cat in widget.controller.categories) {
+      final ctx = _bucketKeys[cat.id]?.currentContext;
+      if (ctx == null) continue;
+      final box = ctx.findRenderObject() as RenderBox?;
+      if (box == null || !box.hasSize || !box.attached) continue;
+      final rect = (box.localToGlobal(Offset.zero) & box.size).inflate(2.0);
+      if (rect.contains(fingerGlobalPoint)) {
+        return cat;
+      }
+    }
+    return null;
+  }
 
-    await Future<void>.delayed(const Duration(milliseconds: 170));
+  Offset? _bucketCenterOf(String categoryId) {
+    final ctx = _bucketKeys[categoryId]?.currentContext;
+    if (ctx == null) return null;
+    final box = ctx.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize || !box.attached) return null;
+    return box.localToGlobal(box.size.center(Offset.zero));
+  }
+
+  List<MemoItem> _buildOrderedDeck(List<MemoItem> raw) {
+    if (raw.isEmpty) return const [];
+    final shift = _skipOffset % raw.length;
+    if (shift == 0) return raw;
+    return [...raw.sublist(shift), ...raw.sublist(0, shift)];
+  }
+
+  Future<void> _commitClassification(MemoItem item, MemoCategory cat) async {
+    await widget.controller.classifyMemo(item.id, cat.id);
     if (!mounted) return;
-
-    await widget.controller.classifyMemo(current.id, cat.id);
-    if (!mounted) return;
     setState(() {
-      _tintingColor = null;
-      _tintingOut = false;
+      _hoveredCategoryId = null;
       _skipOffset = 0;
-      _lastClassifiedMemoId = current.id;
+      _lastUndo = _UndoClassify(item.id);
+      _swallowedCategoryId = cat.id;
+    });
+    Future<void>.delayed(const Duration(milliseconds: 240), () {
+      if (mounted && _swallowedCategoryId == cat.id) {
+        setState(() => _swallowedCategoryId = null);
+      }
+    });
+  }
+
+  Future<void> _commitDeletion(MemoItem item) async {
+    await widget.controller.removeMemo(item.id);
+    if (!mounted) return;
+    setState(() {
+      _hoveredCategoryId = null;
+      _skipOffset = 0;
+      _lastUndo = _UndoDelete(item);
     });
   }
 
   Future<void> _undoLast() async {
-    final lastId = _lastClassifiedMemoId;
-    if (lastId == null) return;
+    final record = _lastUndo;
+    if (record == null) return;
     HapticFeedback.lightImpact();
-    await widget.controller.classifyMemo(lastId, null);
+
+    final bool fromTop;
+    switch (record) {
+      case _UndoClassify(:final memoId):
+        fromTop = false;
+        await widget.controller.classifyMemo(memoId, null);
+      case _UndoDelete(:final deletedItem):
+        fromTop = true;
+        await widget.controller.restoreDeletedMemo(deletedItem);
+    }
+
     if (!mounted) return;
-    setState(() => _lastClassifiedMemoId = null);
+    setState(() {
+      _lastUndo = null;
+      _skipOffset = 0;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _deckController.playUndoEntrance(fromTop: fromTop);
+    });
   }
 
   Future<void> _editMemoSheet(MemoItem item) async {
@@ -91,8 +164,9 @@ class _TriageScreenState extends State<TriageScreen> {
               child: TextField(
                 controller: ctrl,
                 autofocus: true,
-                maxLines: 6,
+                maxLines: 9,
                 minLines: 3,
+                style: const TextStyle(fontSize: 15.5, height: 1.55),
                 decoration: const InputDecoration(border: InputBorder.none),
               ),
             ),
@@ -122,19 +196,30 @@ class _TriageScreenState extends State<TriageScreen> {
     );
   }
 
+  /// 根据分类数量自适应底部紧凑投递坞高度，把最大纵向空间留给上方大卡片
+  double _computeDockHeight(int categoryCount) {
+    if (categoryCount == 0) return 56.0;
+    final rows = ((categoryCount - 1) ~/ 3) + 1;
+    final visibleRows = math.min(rows, 2);
+    final baseHeight = visibleRows * 50.0 + (visibleRows - 1) * 8.0;
+    // 超过 6 个分类时多露 14dp 提示可轻微上下滚动
+    return rows > 2 ? baseHeight + 14.0 : baseHeight;
+  }
+
   @override
   Widget build(BuildContext context) {
-    final list = widget.controller.uncategorizedMemos;
+    final rawList = widget.controller.uncategorizedMemos;
+    final deck = _buildOrderedDeck(rawList);
     final categories = widget.controller.categories;
     final counts = widget.controller.categoryCounts;
 
     return SafeArea(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(20, 12, 20, 14),
+        padding: const EdgeInsets.fromLTRB(20, 12, 20, 10),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // 顶栏
+            // 顶栏（支持撤回分类与撤回上划删除）
             Row(
               children: [
                 const Text(
@@ -146,7 +231,7 @@ class _TriageScreenState extends State<TriageScreen> {
                   ),
                 ),
                 const SizedBox(width: 8),
-                if (list.isNotEmpty)
+                if (deck.isNotEmpty)
                   Flexible(
                     child: Container(
                       padding: const EdgeInsets.symmetric(
@@ -158,7 +243,7 @@ class _TriageScreenState extends State<TriageScreen> {
                         borderRadius: BorderRadius.circular(999),
                       ),
                       child: Text(
-                        '${list.length} 条',
+                        '${deck.length} 条',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -172,9 +257,9 @@ class _TriageScreenState extends State<TriageScreen> {
                 const Spacer(),
                 AnimatedSwitcher(
                   duration: const Duration(milliseconds: 200),
-                  child: _lastClassifiedMemoId != null
+                  child: _lastUndo != null
                       ? TextButton.icon(
-                          key: const ValueKey('undo'),
+                          key: ValueKey(_lastUndo.hashCode),
                           onPressed: _undoLast,
                           icon: const Icon(Icons.undo_rounded, size: 15),
                           label: const Text(
@@ -213,24 +298,37 @@ class _TriageScreenState extends State<TriageScreen> {
                 duration: const Duration(milliseconds: 260),
                 switchInCurve: Curves.easeOutCubic,
                 switchOutCurve: Curves.easeInCubic,
-                child: list.isEmpty
+                child: deck.isEmpty
                     ? _buildEmptyState()
                     : Column(
-                        key: const ValueKey('triage-content'),
+                        key: const ValueKey('large-swipe-triage'),
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          // 上半区：当前待分类卡片
+                          // 上半主视觉（占满除底部紧凑色块坞外的所有纵向空间 ≈ 74%）
                           Expanded(
-                            flex: 5,
-                            child: _buildActiveCard(
-                              list[_skipOffset % list.length],
-                              list.length,
+                            child: SwipeTriageDeck(
+                              items: deck,
+                              deckController: _deckController,
+                              hitTestBucket: _hitTestBucket,
+                              bucketCenterOf: _bucketCenterOf,
+                              onHoverCategoryChanged: (catId) {
+                                if (_hoveredCategoryId != catId) {
+                                  setState(() => _hoveredCategoryId = catId);
+                                }
+                              },
+                              onClassified: _commitClassification,
+                              onDeleted: _commitDeletion,
+                              onNextCard: () {
+                                setState(() => _skipOffset = _skipOffset + 1);
+                              },
+                              onEdit: _editMemoSheet,
                             ),
                           ),
-                          const SizedBox(height: 12),
-                          // 下半区：莫奈分类色块网格
-                          Expanded(
-                            flex: 5,
+                          const SizedBox(height: 10),
+
+                          // 底部紧凑 3 列莫奈色块投递坞
+                          SizedBox(
+                            height: _computeDockHeight(categories.length),
                             child: categories.isEmpty
                                 ? Center(
                                     child: OutlinedButton.icon(
@@ -243,63 +341,107 @@ class _TriageScreenState extends State<TriageScreen> {
                                     ),
                                   )
                                 : GridView.builder(
+                                    padding: EdgeInsets.zero,
+                                    physics: categories.length <= 6
+                                        ? const NeverScrollableScrollPhysics()
+                                        : const BouncingScrollPhysics(),
                                     itemCount: categories.length,
                                     gridDelegate:
                                         const SliverGridDelegateWithFixedCrossAxisCount(
-                                          crossAxisCount: 2,
-                                          mainAxisSpacing: 10,
-                                          crossAxisSpacing: 10,
-                                          mainAxisExtent: 72,
+                                          crossAxisCount: 3,
+                                          mainAxisSpacing: 8,
+                                          crossAxisSpacing: 8,
+                                          mainAxisExtent: 50,
                                         ),
                                     itemBuilder: (ctx, idx) {
                                       final cat = categories[idx];
                                       final sw = cat.swatch;
                                       final count = counts[cat.id] ?? 0;
-                                      final activeItem =
-                                          list[_skipOffset % list.length];
-                                      return ScaleTap(
-                                        onTap: () => _classifyCurrent(
-                                          activeItem,
-                                          cat,
-                                        ),
-                                        child: Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 14,
-                                            vertical: 10,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: sw.background,
-                                            borderRadius: BorderRadius.circular(
-                                              15,
+                                      final isHovered =
+                                          _hoveredCategoryId == cat.id;
+                                      final isSwallowing =
+                                          _swallowedCategoryId == cat.id;
+                                      final targetScale = isSwallowing
+                                          ? 1.07
+                                          : (isHovered ? 1.055 : 1.0);
+
+                                      return KeyedSubtree(
+                                        key: _keyForCategory(cat.id),
+                                        child: ScaleTap(
+                                          onTap: () => _deckController
+                                              .flyToCategory(cat),
+                                          child: AnimatedScale(
+                                            scale: targetScale,
+                                            duration: const Duration(
+                                              milliseconds: 180,
                                             ),
-                                          ),
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            mainAxisAlignment:
-                                                MainAxisAlignment.spaceBetween,
-                                            children: [
-                                              Text(
-                                                cat.name,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(
-                                                  fontSize: 14.5,
-                                                  fontWeight: FontWeight.w700,
-                                                  color: sw.foreground,
+                                            curve: Curves.easeOutBack,
+                                            child: AnimatedContainer(
+                                              duration: const Duration(
+                                                milliseconds: 130,
+                                              ),
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 10,
+                                                    vertical: 8,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: sw.background,
+                                                borderRadius:
+                                                    BorderRadius.circular(14),
+                                                border: Border.all(
+                                                  color: isHovered
+                                                      ? MonetPalette.ink
+                                                      : Colors.transparent,
+                                                  width: 1.8,
                                                 ),
                                               ),
-                                              Text(
-                                                '$count 条',
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(
-                                                  fontSize: 12,
-                                                  color: sw.foreground
-                                                      .withValues(alpha: 0.72),
-                                                ),
+                                              child: Row(
+                                                children: [
+                                                  Expanded(
+                                                    child: Text(
+                                                      cat.name,
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 13.5,
+                                                        fontWeight:
+                                                            FontWeight.w700,
+                                                        color: sw.foreground,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 4),
+                                                  Container(
+                                                    padding:
+                                                        const EdgeInsets.symmetric(
+                                                          horizontal: 5.5,
+                                                          vertical: 1.5,
+                                                        ),
+                                                    decoration: BoxDecoration(
+                                                      color: Colors.white
+                                                          .withValues(
+                                                            alpha: 0.45,
+                                                          ),
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                            999,
+                                                          ),
+                                                    ),
+                                                    child: Text(
+                                                      '$count',
+                                                      style: TextStyle(
+                                                        fontSize: 11,
+                                                        fontWeight:
+                                                            FontWeight.w700,
+                                                        color: sw.foreground,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
                                               ),
-                                            ],
+                                            ),
                                           ),
                                         ),
                                       );
@@ -311,113 +453,6 @@ class _TriageScreenState extends State<TriageScreen> {
               ),
             ),
           ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildActiveCard(MemoItem item, int totalCount) {
-    return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 240),
-      switchInCurve: Curves.easeOutCubic,
-      switchOutCurve: Curves.easeInCubic,
-      transitionBuilder: (child, animation) {
-        return FadeTransition(
-          opacity: animation,
-          child: SlideTransition(
-            position: Tween<Offset>(
-              begin: const Offset(0, 0.06),
-              end: Offset.zero,
-            ).animate(animation),
-            child: child,
-          ),
-        );
-      },
-      child: AnimatedScale(
-        key: ValueKey(item.id),
-        scale: _tintingOut ? 0.95 : 1.0,
-        duration: const Duration(milliseconds: 170),
-        curve: Curves.easeOutCubic,
-        child: AnimatedOpacity(
-          opacity: _tintingOut ? 0.35 : 1.0,
-          duration: const Duration(milliseconds: 170),
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 170),
-            curve: Curves.easeOutCubic,
-            padding: const EdgeInsets.fromLTRB(18, 12, 14, 16),
-            decoration: BoxDecoration(
-              color: _tintingColor ?? MonetPalette.surface,
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: MonetPalette.divider),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        TimeFormat.relative(item.createdAt),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          color: MonetPalette.inkMuted,
-                        ),
-                      ),
-                    ),
-                    if (totalCount > 1)
-                      TextButton(
-                        onPressed: () {
-                          setState(() => _skipOffset = _skipOffset + 1);
-                        },
-                        style: TextButton.styleFrom(
-                          foregroundColor: MonetPalette.inkMuted,
-                          visualDensity: VisualDensity.compact,
-                        ),
-                        child: const Text('下一张', style: TextStyle(fontSize: 12)),
-                      ),
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      tooltip: '编辑',
-                      onPressed: () => _editMemoSheet(item),
-                      icon: const Icon(
-                        Icons.edit_outlined,
-                        size: 18,
-                        color: MonetPalette.inkMuted,
-                      ),
-                    ),
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      tooltip: '删除',
-                      onPressed: () => widget.controller.removeMemo(item.id),
-                      icon: const Icon(
-                        Icons.delete_outline,
-                        size: 18,
-                        color: MonetPalette.inkMuted,
-                      ),
-                    ),
-                  ],
-                ),
-                const Divider(height: 10),
-                Expanded(
-                  child: SingleChildScrollView(
-                    child: Padding(
-                      padding: const EdgeInsets.only(top: 4, right: 4),
-                      child: Text(
-                        item.content,
-                        style: const TextStyle(
-                          fontSize: 16.5,
-                          height: 1.6,
-                          color: MonetPalette.ink,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
         ),
       ),
     );

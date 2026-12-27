@@ -251,6 +251,15 @@ class MemoDatabase {
     });
   }
 
+  /// 无损恢复刚刚上划删除的笔记（保留原创建时间与 ID）
+  Future<void> restoreMemo(MemoItem item) async {
+    await _db.insert(
+      'memos',
+      item.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
   Future<List<MemoItem>> getAllMemos() async {
     final rows = await _db.query(
       'memos',

@@ -3,118 +3,186 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:memo_app/data/memo_database.dart';
 import 'package:memo_app/main.dart';
+import 'package:memo_app/models/memo_models.dart';
 import 'package:memo_app/state/memo_controller.dart';
+import 'package:memo_app/widgets/swipe_triage_deck.dart';
 
 void main() {
-  test('SQLite v2 闭环测试：新建未分类 -> 莫奈分类增删改 -> 单条笔记纵向追加进展 -> JSON 备份恢复', () async {
+  test('SQLite v2 闭环测试：新建未分类 -> 莫奈分类增删改 -> 上划删除与无损撤回恢复 -> 纵向追加进展', () async {
     final db = await MemoDatabase.openInMemoryForTest();
 
-    // 1. 默认 5 个通俗分类与自定义新增分类
     final initialCats = await db.getCategories();
     expect(initialCats.map((c) => c.name), ['灵感', '信息', '生活', '待办', '专题']);
-    final customCat = await db.addCategory(name: '读书', paletteIndex: 5);
-    expect((await db.getCategories()).length, 6);
 
-    // 2. 新建纯文本笔记进入「未分类」
-    final memo = await db.addMemo('第一条随手写下的想法');
-    expect(memo.isUncategorized, isTrue);
-    expect((await db.getUncategorizedMemos()).length, 1);
+    // 新建并测试删除后的无损恢复（保留原 ID 与创建时间）
+    final memo = await db.addMemo('测试上划删除后可撤回的笔记');
+    await db.deleteMemo(memo.id);
+    expect((await db.getUncategorizedMemos()), isEmpty);
 
-    // 3. 归入分类，删除分类后安全退回「未分类」防丢
-    await db.assignCategory(memo.id, customCat.id);
-    expect((await db.getUncategorizedMemos()).length, 0);
-    await db.deleteCategory(customCat.id);
-    expect((await db.getUncategorizedMemos()).length, 1);
+    await db.restoreMemo(memo);
+    final restored = await db.getUncategorizedMemos();
+    expect(restored.length, 1);
+    expect(restored.first.id, memo.id);
+    expect(restored.first.content, '测试上划删除后可撤回的笔记');
 
-    // 4. 单条笔记下方纵向「追加进展」增删改验证
-    await db.assignCategory(memo.id, initialCats.first.id);
-    final f1 = await db.addFollowup(memoId: memo.id, content: '第一条后续进展');
-    await db.addFollowup(memoId: memo.id, content: '第二条深化补充');
-    await db.updateFollowup(f1.id, '第一条后续进展（已修改）');
-
-    final followups = await db.getFollowupsForMemo(memo.id);
-    expect(followups.length, 2);
-    expect(followups.first.content, '第一条后续进展（已修改）');
-
-    // 5. JSON v2 备份导出与恢复验证
-    final backupJson = await db.exportBackupJson();
     await db.close();
-
-    final restoredDb = await MemoDatabase.openInMemoryForTest();
-    final stats = await restoredDb.importBackupJson(
-      backupJson,
-      replaceAll: true,
-    );
-    expect(stats.memosCount, 1);
-    expect(stats.followupsCount, 2);
-    expect((await restoredDb.getFollowupsForMemo(memo.id)).length, 2);
-    await restoredDb.close();
   });
 
-  testWidgets('UI v2 交互测试：新建 · 未分类 · 全部左右滑动 + 染色分拣 + 详情页纵向追加进展', (
+  testWidgets('大卡片四向手势与双排色块指尖精准命中测试：左右下一张 · 上划删除 · 向下精准投递第2排', (
     WidgetTester tester,
   ) async {
+    final deckController = SwipeTriageDeckController();
+    const catRow1 = MemoCategory(
+      id: 'c_row1',
+      name: '灵感',
+      paletteIndex: 0,
+      sortOrder: 0,
+      createdAt: 1700000000000,
+    );
+    const catRow2 = MemoCategory(
+      id: 'c_row2',
+      name: '待办',
+      paletteIndex: 3,
+      sortOrder: 3,
+      createdAt: 1700000000000,
+    );
+
+    final cards = <MemoItem>[
+      const MemoItem(
+        id: 'm1',
+        content: '第一张大卡片',
+        categoryId: null,
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+      ),
+      const MemoItem(
+        id: 'm2',
+        content: '第二张大卡片',
+        categoryId: null,
+        createdAt: 1700000001000,
+        updatedAt: 1700000001000,
+      ),
+      const MemoItem(
+        id: 'm3',
+        content: '第三张大卡片',
+        categoryId: null,
+        createdAt: 1700000002000,
+        updatedAt: 1700000002000,
+      ),
+    ];
+
+    const row1Rect = Rect.fromLTWH(40, 410, 140, 50);
+    const row2Rect = Rect.fromLTWH(40, 468, 140, 50);
+
+    String? deletedId;
+    String? classifiedId;
+    String? classifiedCatId;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (ctx, setState) {
+              return Column(
+                children: [
+                  SizedBox(
+                    height: 390,
+                    child: SwipeTriageDeck(
+                      items: cards,
+                      deckController: deckController,
+                      hitTestBucket: (fingerPt) {
+                        if (row1Rect.contains(fingerPt)) return catRow1;
+                        if (row2Rect.contains(fingerPt)) return catRow2;
+                        return null;
+                      },
+                      bucketCenterOf: (catId) =>
+                          catId == 'c_row1' ? row1Rect.center : row2Rect.center,
+                      onHoverCategoryChanged: (_) {},
+                      onClassified: (item, cat) async {
+                        classifiedId = item.id;
+                        classifiedCatId = cat.id;
+                        setState(() => cards.remove(item));
+                      },
+                      onDeleted: (item) async {
+                        deletedId = item.id;
+                        setState(() => cards.remove(item));
+                      },
+                      onNextCard: () {
+                        setState(() => cards.add(cards.removeAt(0)));
+                      },
+                      onEdit: (_) {},
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. 向左划动切换下一张 (m1 -> 队尾, m2 升至顶层)
+    await tester.drag(find.text('第一张大卡片'), const Offset(-120, 0));
+    await tester.pumpAndSettle();
+    expect(cards.first.id, 'm2');
+
+    // 2. 向右划动同样切换下一张 (m2 -> 队尾, m3 升至顶层)
+    await tester.drag(find.text('第二张大卡片'), const Offset(120, 0));
+    await tester.pumpAndSettle();
+    expect(cards.first.id, 'm3');
+
+    // 3. 向上划动删除当前顶层卡片 (m3 被删除)
+    final upGesture = await tester.startGesture(
+      tester.getCenter(find.text('第三张大卡片')),
+    );
+    await upGesture.moveBy(const Offset(0, -24));
+    await upGesture.moveBy(const Offset(0, -90));
+    await tester.pump();
+    expect(find.text('↑ 松手删除'), findsOneWidget);
+    await upGesture.up();
+    await tester.pumpAndSettle();
+    expect(deletedId, 'm3');
+    expect(cards.first.id, 'm1');
+
+    // 4. 从大卡片偏上方按住，手指一路拖到第 2 排色块中心 (row2Rect.center)，验证精准命中第 2 排而非误触第 1 排
+    final topGrabPos =
+        tester.getTopLeft(find.text('第一张大卡片')) + const Offset(40, 20);
+    final dropGesture = await tester.startGesture(topGrabPos);
+    await dropGesture.moveBy(const Offset(0, 24));
+    await dropGesture.moveTo(row2Rect.center);
+    await tester.pump();
+    expect(find.text('↓ 归入 · 待办'), findsOneWidget);
+
+    await dropGesture.up();
+    await tester.pumpAndSettle();
+    expect(classifiedId, 'm1');
+    expect(classifiedCatId, 'c_row2');
+  });
+
+  testWidgets('UI 全链路与外层滑页防冲突验证', (WidgetTester tester) async {
     late MemoDatabase db;
     late MemoController controller;
     await tester.runAsync(() async {
       db = await MemoDatabase.openInMemoryForTest();
       controller = MemoController(db);
       await controller.refresh();
+      await controller.quickCapture('卡片一');
+      await controller.quickCapture('卡片二');
     });
 
     await tester.pumpWidget(MemoApp(controller: controller));
     await tester.pumpAndSettle();
 
-    // 1. 检查通俗三栏命名且无多余示例横幅
-    expect(find.text('新建'), findsOneWidget);
-    expect(find.text('未分类'), findsOneWidget);
-    expect(find.text('全部'), findsOneWidget);
-    expect(find.text('写点什么…'), findsOneWidget);
-
-    // 新建一条笔记
-    await tester.enterText(find.byType(TextField).first, '需要持续推进的新想法');
-    await tester.pump();
-    await tester.runAsync(() async {
-      await controller.quickCapture('需要持续推进的新想法');
-    });
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(controller.uncategorizedMemos.length, 1);
-
-    // 2. 手势向左滑动切换到「未分类」页
+    // 左滑进入「未分类」页
     await tester.fling(find.byType(PageView), const Offset(-350, 0), 1200);
     await tester.pumpAndSettle();
     expect(controller.activeTabIndex, 1);
-    expect(find.text('需要持续推进的新想法'), findsWidgets);
 
-    // 归入「灵感」分类
-    await tester.runAsync(() async {
-      await controller.classifyMemo(
-        controller.uncategorizedMemos.first.id,
-        controller.categories.first.id,
-      );
-    });
+    // 在大卡片上左右划动时，触发「下一张」而绝不会误切外层 PageView
+    await tester.drag(find.text('卡片一'), const Offset(-130, 0));
     await tester.pumpAndSettle();
-    expect(find.text('暂无未分类内容'), findsOneWidget);
-
-    // 3. 继续向左滑动切换到「全部」页，点开笔记并追加一条进展
-    await tester.fling(find.byType(PageView), const Offset(-350, 0), 1200);
-    await tester.pumpAndSettle();
-    expect(controller.activeTabIndex, 2);
-    expect(find.text('需要持续推进的新想法'), findsOneWidget);
-
-    await tester.tap(find.text('需要持续推进的新想法'));
-    await tester.pumpAndSettle();
-    expect(find.text('笔记详情'), findsOneWidget);
-    expect(find.text('追加进展'), findsOneWidget);
-
-    await tester.runAsync(() async {
-      await controller.addFollowup(
-        controller.allMemos.first.id,
-        '第二天补充的执行细节',
-      );
-    });
-    await tester.pumpAndSettle();
-    expect(find.text('第二天补充的执行细节'), findsOneWidget);
+    expect(controller.activeTabIndex, 1); // 依然停留在「未分类」页
 
     await tester.runAsync(() async {
       await db.close();

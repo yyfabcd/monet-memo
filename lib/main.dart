@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'data/memo_database.dart';
 import 'screens/capture_screen.dart';
@@ -10,6 +11,14 @@ import 'widgets/settings_backup_sheet.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  SystemChrome.setSystemUIOverlayStyle(
+    const SystemUiOverlayStyle(
+      statusBarColor: Colors.transparent,
+      statusBarIconBrightness: Brightness.dark,
+      systemNavigationBarColor: MonetPalette.canvas,
+      systemNavigationBarIconBrightness: Brightness.dark,
+    ),
+  );
   runApp(const MemoBootstrap());
 }
 

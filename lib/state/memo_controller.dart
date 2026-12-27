@@ -148,6 +148,11 @@ class MemoController extends ChangeNotifier {
     await refresh();
   }
 
+  Future<void> restoreDeletedMemo(MemoItem item) async {
+    await _db.restoreMemo(item);
+    await refresh();
+  }
+
   // ===================== 纵向「追加进展」动作 =====================
 
   Future<MemoFollowup> addFollowup(String memoId, String content) async {
